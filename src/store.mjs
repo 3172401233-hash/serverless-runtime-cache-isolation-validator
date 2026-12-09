@@ -2,6 +2,7 @@ import { promises as fs } from 'node:fs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { buildCacheKey } from './key.mjs';
+import { withCacheLock } from './lock.mjs';
 
 /**
  * 崩溃安全的 L2 磁盘缓存。
@@ -14,7 +15,8 @@ import { buildCacheKey } from './key.mjs';
  * 并对每个已提交条目做信封/校验和/身份复核，损坏即剔除。
  */
 export class DiskCacheStore {
-  constructor(rootDir, { metrics, fault } = {}) {
+  constructor(rootDir, options = {}) {
+    const { metrics, fault } = options;
     this.rootDir = rootDir;
     this.blobDir = path.join(rootDir, 'blobs');
     this.indexPath = path.join(rootDir, 'index.json');
@@ -22,11 +24,12 @@ export class DiskCacheStore {
     this.fault = fault;
     this.index = { version: 1, entries: {} };
     this.writeChain = Promise.resolve();
+    this.lockOptions = options.lock ?? {};
   }
 
   async init() {
     await fs.mkdir(this.blobDir, { recursive: true });
-    await this.#recover();
+    await withCacheLock(this.rootDir, () => this.#recover(), this.lockOptions);
   }
 
   #tmpName(key) {
@@ -79,11 +82,9 @@ export class DiskCacheStore {
     }
 
     try {
-      this.index = JSON.parse(await fs.readFile(this.indexPath, 'utf8'));
-    } catch (error) {
-      if (error.code !== 'ENOENT') {
-        if (this.metrics) this.metrics.rejectedCorrupt++;
-      }
+      this.index = await this.#readIndex();
+    } catch {
+      if (this.metrics) this.metrics.rejectedCorrupt++;
       this.index = { version: 1, entries: {} };
     }
 
@@ -152,8 +153,25 @@ export class DiskCacheStore {
     await this.#writeFileAtomic(this.indexPath, JSON.stringify(this.index));
   }
 
+  async #readIndex() {
+    let raw;
+    try {
+      raw = await fs.readFile(this.indexPath, 'utf8');
+    } catch (error) {
+      if (error.code === 'ENOENT') return { version: 1, entries: {} };
+      throw error;
+    }
+    const index = JSON.parse(raw);
+    if (!index || typeof index !== 'object' || !index.entries || typeof index.entries !== 'object') {
+      return { version: 1, entries: {} };
+    }
+    return index;
+  }
+
   commit(key, sealedEnvelope) {
-    const result = this.writeChain.then(() => this.#commitInner(key, sealedEnvelope));
+    const result = this.writeChain.then(() =>
+      withCacheLock(this.rootDir, () => this.#commitInner(key, sealedEnvelope), this.lockOptions)
+    );
     this.writeChain = result.catch(() => {});
     return result;
   }
@@ -180,6 +198,9 @@ export class DiskCacheStore {
       await fs.appendFile(target, '\n{"half":');
     }
 
+    this.index = await this.#readIndex();
+    this.index.version = 1;
+    this.index.entries = this.index.entries ?? {};
     this.index.entries[key] = {
       identity: sealedEnvelope.identity,
       sourceHash: sealedEnvelope.sourceHash,
@@ -191,6 +212,10 @@ export class DiskCacheStore {
   }
 
   async load(key) {
+    try {
+      this.index = await this.#readIndex();
+    } catch {
+    }
     if (!this.index.entries[key]) return { ok: false, reason: 'MISS' };
     return this.#loadAndVerify(key);
   }
@@ -204,13 +229,16 @@ export class DiskCacheStore {
   }
 
   async sweepRejected() {
-    const verified = {};
-    for (const key of Object.keys(this.index.entries)) {
-      const result = await this.#loadAndVerify(key);
-      if (result.ok) verified[key] = this.index.entries[key];
-    }
-    this.index.entries = verified;
-    await this.#persistIndex();
+    await withCacheLock(this.rootDir, async () => {
+      this.index = await this.#readIndex();
+      const verified = {};
+      for (const key of Object.keys(this.index.entries)) {
+        const result = await this.#loadAndVerify(key);
+        if (result.ok) verified[key] = this.index.entries[key];
+      }
+      this.index.entries = verified;
+      await this.#persistIndex();
+    }, this.lockOptions);
   }
 
   stats() {
