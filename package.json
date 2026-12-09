@@ -1,0 +1,16 @@
+{
+  "name": "serverless-runtime-cache-isolation-validator",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "多租户函数运行时缓存隔离校验器：缓存键租户/工具链/ABI 全维度隔离、原子落盘、LRU 固定上限与场景化验证",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test --test-reporter=spec 'test/**/*.test.mjs'",
+    "validate": "node scripts/run-validation.mjs",
+    "crash:writer": "node test/crash-writer.mjs",
+    "crash:reader": "node test/crash-reader.mjs"
+  }
+}
